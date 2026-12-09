@@ -1,7 +1,7 @@
 use crate::{AppState, config::Config};
 use axum::{
     Form, Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -12,14 +12,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rand::TryRngCore;
 use serde::Deserialize;
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use tower_http::cors::{Any, CorsLayer};
 use url::Url;
 
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
-const MAX_LONG_URL_CHARS: usize = 8192;
 const SHORT_KEY_ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const RESERVED: &[&str] = &["short", "api", "admin"];
 
@@ -39,8 +38,12 @@ pub fn router(state: AppState) -> Router {
         permits: Arc::new(Semaphore::new(state.config.max_concurrent_requests)),
         timeout: Duration::from_secs(state.config.request_timeout_secs),
     };
+    let index_html = Bytes::from(include_str!("../public/index.html").replace(
+        "{{MAX_LONG_URL_CHARS}}",
+        &state.config.max_long_url_chars.to_string(),
+    ));
     let router = Router::new()
-        .route("/", get(index))
+        .route("/", get(move || index(index_html)))
         .route("/app.js", get(javascript))
         .route("/styles.css", get(stylesheet))
         .route("/logo.svg", get(logo_svg))
@@ -116,13 +119,13 @@ async fn strip_head_body(request: Request, next: Next) -> Response {
     response
 }
 
-async fn index() -> impl IntoResponse {
+async fn index(html: Bytes) -> impl IntoResponse {
     (
         [
             (header::CACHE_CONTROL, "no-cache"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        Html(include_str!("../public/index.html")),
+        Html(html),
     )
 }
 
@@ -304,10 +307,11 @@ async fn create(State(state): State<AppState>, request: Request) -> Response {
                 .is_empty()
                 .then_some(public_base_url.as_str()),
         );
-    let long_url = match normalize_long_url(&input.long_url, aliases) {
-        Ok(url) => url,
-        Err(message) => return input_error(legacy, StatusCode::BAD_REQUEST, message),
-    };
+    let long_url =
+        match normalize_long_url(&input.long_url, aliases, state.config.max_long_url_chars) {
+            Ok(url) => url,
+            Err(message) => return input_error(legacy, StatusCode::BAD_REQUEST, &message),
+        };
     if !input.short_key.is_empty()
         && let Err(message) = validate_short_key(&input.short_key)
     {
@@ -479,7 +483,8 @@ fn validate_short_key(key: &str) -> Result<(), &'static str> {
 fn normalize_long_url<'a>(
     raw: &str,
     public_base_urls: impl IntoIterator<Item = &'a str>,
-) -> Result<String, &'static str> {
+    max_chars: usize,
+) -> Result<String, Cow<'static, str>> {
     fn parse(raw: &str) -> Option<Url> {
         if raw.chars().any(|c| c.is_ascii_control()) {
             return None;
@@ -500,13 +505,13 @@ fn normalize_long_url<'a>(
             parse(&decoded).ok_or("invalid long URL; only HTTP and HTTPS are supported")?;
         (decoded, parsed)
     };
-    if long_url.chars().count() > MAX_LONG_URL_CHARS {
-        return Err("long URL exceeds 8192 characters");
+    if long_url.chars().count() > max_chars {
+        return Err(format!("long URL exceeds {max_chars} characters").into());
     }
     for origin in public_base_urls {
         let public = Url::parse(origin).map_err(|_| "invalid service URL")?;
         if same_authority(&parsed, &public) {
-            return Err("long URL must not point to this service");
+            return Err("long URL must not point to this service".into());
         }
     }
     // URL serialization encodes Unicode and spaces into a valid Location header.
@@ -546,6 +551,7 @@ fn random_short_key() -> Result<String, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_MAX_LONG_URL_CHARS;
 
     #[test]
     fn short_keys_are_bounded_and_routes_reserved() {
@@ -572,12 +578,17 @@ mod tests {
     fn urls_accept_http_and_legacy_base64_and_encode_unicode() {
         let base = "https://s.example";
         assert_eq!(
-            normalize_long_url("https://example.com/path?q=one", [base]).unwrap(),
+            normalize_long_url(
+                "https://example.com/path?q=one",
+                [base],
+                DEFAULT_MAX_LONG_URL_CHARS
+            )
+            .unwrap(),
             "https://example.com/path?q=one"
         );
         let encoded = STANDARD.encode("https://example.com/订阅");
         assert_eq!(
-            normalize_long_url(&encoded, [base]).unwrap(),
+            normalize_long_url(&encoded, [base], DEFAULT_MAX_LONG_URL_CHARS).unwrap(),
             "https://example.com/%E8%AE%A2%E9%98%85"
         );
         for raw in [
@@ -586,12 +597,30 @@ mod tests {
             "https://example.com/\r\nLocation:bad",
             "not-a-url",
         ] {
-            assert!(normalize_long_url(raw, [base]).is_err());
+            assert!(normalize_long_url(raw, [base], DEFAULT_MAX_LONG_URL_CHARS).is_err());
         }
-        assert!(
-            normalize_long_url(&format!("https://example.com/{}", "a".repeat(8192)), [base])
-                .is_err()
-        );
+    }
+
+    #[test]
+    fn url_length_limit_counts_unicode_characters_after_base64_decoding() {
+        let base = "https://s.example";
+        let prefix = "https://example.com/?q=";
+        let max_chars = 9000;
+        let at_limit = format!("{prefix}{}", "😀".repeat(max_chars - prefix.len()));
+        let over_limit = format!("{at_limit}😀");
+        assert!(at_limit.len() > max_chars);
+        for input in [at_limit.clone(), STANDARD.encode(&at_limit)] {
+            let normalized = normalize_long_url(&input, [base], max_chars).unwrap();
+            assert!(normalized.starts_with(prefix));
+            assert!(normalized.ends_with("%F0%9F%98%80"));
+            assert!(normalize_long_url(&input, [base], DEFAULT_MAX_LONG_URL_CHARS).is_err());
+        }
+        for input in [over_limit.clone(), STANDARD.encode(over_limit)] {
+            assert_eq!(
+                normalize_long_url(&input, [base], max_chars).unwrap_err(),
+                "long URL exceeds 9000 characters"
+            );
+        }
     }
 
     #[test]
@@ -603,11 +632,18 @@ mod tests {
             "http://short.example.:80/abc",
         ] {
             assert!(
-                normalize_long_url(raw, [base]).is_err(),
+                normalize_long_url(raw, [base], DEFAULT_MAX_LONG_URL_CHARS).is_err(),
                 "accepted self reference {raw}"
             );
         }
-        assert!(normalize_long_url("https://short.example:8443/path", [base]).is_ok());
+        assert!(
+            normalize_long_url(
+                "https://short.example:8443/path",
+                [base],
+                DEFAULT_MAX_LONG_URL_CHARS
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -802,7 +838,8 @@ mod tests {
         assert!(
             normalize_long_url(
                 "http://short.example:28765/loop",
-                [request_public_base(&config, &headers).unwrap().as_str()]
+                [request_public_base(&config, &headers).unwrap().as_str()],
+                config.max_long_url_chars
             )
             .is_err()
         );
@@ -952,14 +989,19 @@ mod tests {
             "https://d1.mk:443/existing",
         ] {
             assert!(
-                normalize_long_url(target, config.public_base_urls.iter().map(String::as_str))
-                    .is_err()
+                normalize_long_url(
+                    target,
+                    config.public_base_urls.iter().map(String::as_str),
+                    config.max_long_url_chars
+                )
+                .is_err()
             );
         }
         assert!(
             normalize_long_url(
                 "https://external.example/config",
-                config.public_base_urls.iter().map(String::as_str)
+                config.public_base_urls.iter().map(String::as_str),
+                config.max_long_url_chars
             )
             .is_ok()
         );
@@ -967,7 +1009,8 @@ mod tests {
         assert!(
             normalize_long_url(
                 &encoded_alias,
-                config.public_base_urls.iter().map(String::as_str)
+                config.public_base_urls.iter().map(String::as_str),
+                config.max_long_url_chars
             )
             .is_err()
         );

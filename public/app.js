@@ -50,6 +50,7 @@
     const MAX_HISTORY = 5;
     const form = document.querySelector('#shorten-form');
     const longInput = document.querySelector('#long-url');
+    const maxLongUrlChars = Number(longInput.dataset.maxLongUrlChars);
     const shortInput = document.querySelector('#short-key');
     const tokenInput = document.querySelector('#api-token');
     const submitButton = document.querySelector('#submit-button');
@@ -210,9 +211,15 @@
         showError('请填写以 http:// 或 https:// 开头的完整链接。', longInput);
         return;
       }
-      if (Array.from(longUrl).length > 8192) {
-        showError('原始链接过长，最多支持 8192 个字符。', longInput);
-        return;
+      if (Number.isSafeInteger(maxLongUrlChars) && maxLongUrlChars > 0) {
+        let remaining = maxLongUrlChars;
+        // String iteration counts Unicode code points, unlike HTML maxlength.
+        for (const _ of longUrl) {
+          if (--remaining < 0) {
+            showError(`原始链接过长，最多支持 ${maxLongUrlChars} 个字符。`, longInput);
+            return;
+          }
+        }
       }
       if (shortKey && !/^[A-Za-z0-9_-]{1,20}$/.test(shortKey)) {
         showError('短码最多 20 位，仅支持字母、数字、短横线与下划线。', shortInput);

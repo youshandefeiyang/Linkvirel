@@ -179,7 +179,7 @@ def run(args):
             wait_until(lambda: redis_command(redis_port, 0, "PING") == "PONG", "temporary Redis")
 
             def start_app(name, db=7, status=None, cache=256, token=None, cors="*",
-                          cors_enabled=True, dynamic=False):
+                          cors_enabled=True, dynamic=False, max_long_url_chars=None, env_file=False):
                 port = free_port()
                 base = f"http://127.0.0.1:{port}"
                 # Poisoned host variables must not override JSON configuration.
@@ -189,6 +189,7 @@ def run(args):
                     "LINKVIREL_REDIS_HOST": "127.0.0.1",
                     "LINKVIREL_REDIS_PORT": "1", "LINKVIREL_REDIS_PASSWORD": "ignored-host-password",
                     "LINKVIREL_CORS_ENABLED": "false", "UNRELATED_PORT": "1",
+                    "LINKVIREL_MAX_LONG_URL_CHARS": "1",
                 })
                 config = {
                     "host": "127.0.0.1", "port": port,
@@ -204,11 +205,22 @@ def run(args):
                 }
                 if status is not None:
                     config["redirect_status"] = status
-                config_path = temp / (name + ".json")
-                config_path.write_text(json.dumps(config))
+                if max_long_url_chars is not None:
+                    config["max_long_url_chars"] = max_long_url_chars
+                if env_file:
+                    config_path = temp / (name + ".env")
+                    config_path.write_text("".join(
+                        f"LINKVIREL_{key.upper()}='{value if isinstance(value, str) else json.dumps(value)}'\n"
+                        for key, value in config.items()
+                    ))
+                    config_arg = "--env-file"
+                else:
+                    config_path = temp / (name + ".json")
+                    config_path.write_text(json.dumps(config))
+                    config_arg = "--config"
                 log = (temp / (name + ".log")).open("wb")
                 logs.append(log)
-                process = subprocess.Popen([binary, "--config", str(config_path)],
+                process = subprocess.Popen([binary, config_arg, str(config_path)],
                                            env=env, cwd=directory,
                                            stdout=log, stderr=subprocess.STDOUT)
                 processes.append(process)
@@ -281,6 +293,36 @@ def run(args):
             require(request(app, "/api/healthz")[0] == 200, "healthz")
             require(request(app, "/")[0] == 200, "embedded homepage works outside repository")
             print("PASS startup, embedded assets and health/readiness", flush=True)
+
+            # The runtime limit applies to input, including decoded Unicode, not existing redirects.
+            larger = start_app("long-json", max_long_url_chars=32768)
+            dotenv = start_app("long-dotenv", max_long_url_chars=9000, env_file=True)
+            for base, max_chars in [(app, 8192), (larger, 32768), (dotenv, 9000)]:
+                homepage = request(base, "/")[2]
+                require(f'data-max-long-url-chars="{max_chars}"'.encode() in homepage,
+                        "embedded UI did not receive the effective URL limit")
+            prefix = "https://example.com/?q="
+            long_target = prefix + "a" * (32768 - len(prefix))
+            status, _, result = create(app, "limits-default", long_target, path="/api/short")
+            require(status == 400 and result.get("Message") == "long URL exceeds 8192 characters",
+                    "old config should still enforce 8192 characters")
+            status, _, result = create(larger, "limits-custom", long_target, path="/api/short")
+            require(status == 201 and success(result), "the configured limit must be inclusive")
+            require(request(app, "/limits-custom", "HEAD")[1].get("location") == long_target,
+                    "a lower creation limit must not break an existing redirect")
+            status, _, result = create(larger, "limits-over", long_target + "a")
+            require(status == 200 and result.get("Code") == 1001
+                    and result.get("Message") == "long URL exceeds 32768 characters",
+                    "legacy endpoint must enforce the same custom limit")
+            unicode_target = prefix + "a" * (8999 - len(prefix)) + "😀"
+            encoded = base64.b64encode(unicode_target.encode()).decode()
+            status, _, result = create(dotenv, "limits-env", encoded, path="/api/short")
+            require(status == 201 and success(result), ".env limit must count decoded Unicode code points")
+            encoded = base64.b64encode((unicode_target + "😀").encode()).decode()
+            status, _, result = create(dotenv, "limits-env-over", encoded, path="/api/short")
+            require(status == 400 and result.get("Message") == "long URL exceeds 9000 characters",
+                    ".env limit must reject decoded URLs above the bound")
+            print("PASS configurable URL length in JSON/.env, Unicode/Base64 boundaries and UI", flush=True)
 
             # Existing Redis string keys retain their TTL and require no key migration.
             redis_command(redis_port, 7, "SET", "legacy", target, "PX", 10000)

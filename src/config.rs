@@ -15,6 +15,7 @@ const DEFAULT_PORT: u16 = 28765;
 const DEFAULT_REDIS_HOST: &str = "127.0.0.1";
 const DEFAULT_REDIS_PORT: u16 = 6379;
 const DEFAULT_LOG_FILTER: &str = "warn,linkvirel=info";
+pub(crate) const DEFAULT_MAX_LONG_URL_CHARS: usize = 8192;
 
 /// Validated runtime settings. Only the selected configuration file is authoritative.
 #[derive(Clone)]
@@ -30,6 +31,7 @@ pub struct Config {
     pub cache_ttl_secs: u64,
     pub negative_cache_ttl_ms: u64,
     pub short_ttl_secs: u64,
+    pub max_long_url_chars: usize,
     pub redirect_status: u16,
     pub cors_enabled: bool,
     pub cors_origins: String,
@@ -62,6 +64,7 @@ impl fmt::Debug for Config {
             .field("cache_ttl_secs", &self.cache_ttl_secs)
             .field("negative_cache_ttl_ms", &self.negative_cache_ttl_ms)
             .field("short_ttl_secs", &self.short_ttl_secs)
+            .field("max_long_url_chars", &self.max_long_url_chars)
             .field("redirect_status", &self.redirect_status)
             .field("cors_enabled", &self.cors_enabled)
             .field("cors_origins", &self.cors_origins)
@@ -160,6 +163,8 @@ struct FileConfig {
     negative_cache_ttl_ms: Option<u64>,
     #[serde(default, deserialize_with = "empty_is_none")]
     short_ttl_secs: Option<u64>,
+    #[serde(default, deserialize_with = "empty_is_none")]
+    max_long_url_chars: Option<usize>,
     #[serde(default, deserialize_with = "empty_is_none")]
     redirect_status: Option<u16>,
     #[serde(default, deserialize_with = "empty_is_none")]
@@ -297,6 +302,7 @@ impl Config {
             "cache_ttl_secs": config.cache_ttl_secs,
             "negative_cache_ttl_ms": config.negative_cache_ttl_ms,
             "short_ttl_secs": config.short_ttl_secs,
+            "max_long_url_chars": config.max_long_url_chars,
             "redirect_status": config.redirect_status,
             "cors_origins": config.cors_origins,
             "max_concurrent_requests": config.max_concurrent_requests,
@@ -386,6 +392,9 @@ impl Config {
         let cache_ttl_secs = file.cache_ttl_secs.unwrap_or(30);
         let negative_cache_ttl_ms = file.negative_cache_ttl_ms.unwrap_or(0);
         let short_ttl_secs = file.short_ttl_secs.unwrap_or(31_536_000);
+        let max_long_url_chars = file
+            .max_long_url_chars
+            .unwrap_or(DEFAULT_MAX_LONG_URL_CHARS);
         let redirect_status = file.redirect_status.unwrap_or(302);
         let max_concurrent_requests = file.max_concurrent_requests.unwrap_or(16384);
         let request_timeout_secs = file.request_timeout_secs.unwrap_or(10);
@@ -414,6 +423,9 @@ impl Config {
         if !(1..=3_153_600_000).contains(&short_ttl_secs) {
             return Err("short_ttl_secs must be positive and at most 100 years".into());
         }
+        if max_long_url_chars == 0 {
+            return Err("max_long_url_chars must be a positive integer".into());
+        }
         if !matches!(redirect_status, 301 | 302 | 307 | 308) {
             return Err("redirect_status must be 301, 302, 307, or 308".into());
         }
@@ -437,6 +449,7 @@ impl Config {
             cache_ttl_secs,
             negative_cache_ttl_ms,
             short_ttl_secs,
+            max_long_url_chars,
             redirect_status,
             cors_enabled: file.cors_enabled.unwrap_or(true),
             cors_origins,
@@ -729,6 +742,50 @@ mod tests {
     }
 
     #[test]
+    fn long_url_limit_defaults_and_accepts_positive_integers_in_both_formats() {
+        for json in [
+            "{}",
+            r#"{"max_long_url_chars":null}"#,
+            r#"{"max_long_url_chars":""}"#,
+        ] {
+            assert_eq!(
+                Config::from_json_str(json).unwrap().max_long_url_chars,
+                DEFAULT_MAX_LONG_URL_CHARS
+            );
+        }
+        let dotenv = env_text("localhost");
+        for setting in ["", "LINKVIREL_MAX_LONG_URL_CHARS=\n"] {
+            assert_eq!(
+                Config::from_env_str(&format!("{dotenv}{setting}"))
+                    .unwrap()
+                    .max_long_url_chars,
+                DEFAULT_MAX_LONG_URL_CHARS
+            );
+        }
+        for limit in [1, 32_768] {
+            let json = json!({ "max_long_url_chars": limit }).to_string();
+            assert_eq!(
+                Config::from_json_str(&json).unwrap().max_long_url_chars,
+                limit
+            );
+            assert_eq!(
+                Config::from_env_str(&format!("{dotenv}LINKVIREL_MAX_LONG_URL_CHARS={limit}\n"))
+                    .unwrap()
+                    .max_long_url_chars,
+                limit
+            );
+        }
+        for value in ["0", "-1", "2.5", r#""32768""#, "true"] {
+            let json = format!(r#"{{"max_long_url_chars":{value}}}"#);
+            assert!(Config::from_json_str(&json).is_err(), "accepted {json}");
+        }
+        for value in ["0", "-1", "2.5", "invalid", "true"] {
+            let text = format!("{dotenv}LINKVIREL_MAX_LONG_URL_CHARS={value}\n");
+            assert!(Config::from_env_str(&text).is_err(), "accepted {value}");
+        }
+    }
+
+    #[test]
     fn db_is_authoritative_including_default_zero_and_secrets_are_redacted() {
         let config = Config::from_json_str(r#"{"redis_url":"rediss://alice:p%40ss@localhost:6380/7","redis_db":"","api_token":" exact-token "}"#).unwrap();
         assert_eq!(config.redis_url, "rediss://alice:p%40ss@localhost:6380/0");
@@ -901,6 +958,7 @@ mod tests {
         assert_eq!(template["redis_host"], DEFAULT_REDIS_HOST);
         assert_eq!(template["redis_port"], DEFAULT_REDIS_PORT);
         assert_eq!(template["redis_password"], "");
+        assert_eq!(template["max_long_url_chars"], DEFAULT_MAX_LONG_URL_CHARS);
         assert!(template.get("public_base_url").is_none());
         assert!(template.get("redis_url").is_none());
     }

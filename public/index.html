@@ -33,8 +33,8 @@
       <form id="shorten-form" novalidate>
         <div class="field">
           <label for="long-url">原始链接</label>
-          <textarea id="long-url" name="longUrl" rows="4" maxlength="8192" placeholder="https://example.com/…" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" required aria-describedby="long-url-hint"></textarea>
-          <p class="field-hint" id="long-url-hint">支持 HTTP 和 HTTPS 链接。</p>
+          <textarea id="long-url" name="longUrl" rows="4" data-max-long-url-chars="{{MAX_LONG_URL_CHARS}}" placeholder="https://example.com/…" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" required aria-describedby="long-url-hint"></textarea>
+          <p class="field-hint" id="long-url-hint">支持 HTTP 和 HTTPS 链接，最多 {{MAX_LONG_URL_CHARS}} 个字符。</p>
         </div>
         <div class="field">
           <label for="short-key">自定义短码 <span class="optional">可选</span></label>

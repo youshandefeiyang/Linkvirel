@@ -22,7 +22,7 @@ Linkvirel 是基于 Rust、Axum 和 Redis 的短链接服务：创建短链、�
 ## 功能
 
 - 支持自动短码与自定义短码，原子创建防止并发覆盖。
-- JSON、URL 编码表单、multipart 和标准 Base64 输入。
+- JSON、URL 编码表单、multipart 和标准 Base64 输入，支持自定义长链接字符数上限。
 - GET/HEAD 返回相同跳转状态和 `Location`；默认 302，可选 301、307、308。
 - 多域名列表按当前 Host 选择 HTTPS 地址，同一短码可从多个配置域名访问。
 - Redis 为唯一持久存储，主机、端口、密码分别配置，支持逻辑 DB 编号和多实例部署。
@@ -140,6 +140,8 @@ location ~ .*\.(js|css)?$
 
 这些正则规则会优先于普通的 `location /` 匹配资源请求，转而读取网站目录；Linkvirel 的 JS、CSS 和图标由二进制内嵌提供，应交给后端返回，否则可能出现 `/app.js`、`/styles.css` 或图片 404。
 
+提高长链接上限后，如果创建成功但打开短链报 502，且 Nginx 日志出现 `upstream sent too big header`，请检查代理的 [`proxy_buffer_size`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffer_size)。缓冲区需要容纳包含 `Location` 在内的整个上游响应头；按实际响应头的字节数调整，必要时配套调整 `proxy_buffers` 和 `proxy_busy_buffers_size`。直接部署和 Docker Compose 中的 Nginx 都适用。
+
 HTTPS 站点还应在 `public_base_urls` 中配置实际的 HTTPS 域名，确保生成的短链使用正确协议。保存宝塔配置后检查并重载 Nginx：
 
 ```bash
@@ -225,11 +227,21 @@ docker run -d --name linkvirel --restart unless-stopped \
 | `cache_ttl_secs` | `30` | 正向缓存最长寿命，秒 |
 | `negative_cache_ttl_ms` | `0` | 不存在短码的缓存时长，毫秒；默认关闭 |
 | `short_ttl_secs` | `31536000` | 新短链 TTL，默认 365 天 |
+| `max_long_url_chars` | `8192` | 创建短链时，原始 URL 的最大 Unicode 字符数；必须为正整数 |
 | `redirect_status` | `302` | 301、302、307、308 之一 |
 | `cors_origins` | `*` | 允许的 Origin，多个以逗号分隔，仅在 CORS 开启时生效 |
 | `max_concurrent_requests` | `16384` | 每实例 HTTP 并发上限 |
 | `request_timeout_secs` | `10` | HTTP 请求超时，秒 |
 | `log_filter` | `warn,linkvirel=info` | 日志过滤规则，日志输出到标准输出/错误 |
+
+### 自定义长链接字符数上限
+
+不配置时默认为 **8192 个 Unicode 字符（按码点而非字节计数）**。例如要将上限提高到 32768：
+
+- **二进制 / PM2**：在现有 `Linkvirel.json` 中添加或修改 `"max_long_url_chars": 32768`。重启程序；PM2 使用 `pm2 restart Linkvirel`。
+- **Docker / Docker Compose**：在挂载到 `/app/.env` 的文件中添加或修改 `LINKVIREL_MAX_LONG_URL_CHARS=32768`，保留其他配置。用原有挂载参数重新创建容器；Compose 使用下文的重建命令，保留原副本数。
+
+该设置只限制**新建**短链，不影响已有短链。多实例部署应使用相同的值，避免不同实例对同一个创建请求产生不同的校验结果。提高字符数上限不会扩大 **256 KiB** 的创建请求体限制（包含 JSON、表单或 Base64 等编码开销），也不会改变反代、浏览器、订阅客户端或目标服务自身的大小限制。
 
 ### 多域名与动态 IP:端口
 
@@ -283,7 +295,7 @@ docker compose up -d --force-recreate --scale app=3 app nginx
 LINKVIREL_PUBLIC_BASE_URLS='["https://v1.mk","https://d1.mk"]'
 ```
 
-其他 JSON 字段对应 `LINKVIREL_` 加大写字段名，例如 `cache_capacity` 对应 `LINKVIREL_CACHE_CAPACITY`；`host` 对应 `LINKVIREL_HOST`。高级配置见示例文件。日志通过 `log_filter` 配置。
+其他 JSON 字段对应 `LINKVIREL_` 加大写字段名，例如 `cache_capacity` 对应 `LINKVIREL_CACHE_CAPACITY`；`host` 对应 `LINKVIREL_HOST`。`LINKVIREL_MAX_LONG_URL_CHARS` 是可选键，省略时使用默认值 8192。高级配置见示例文件。日志通过 `log_filter` 配置。
 
 `.env` 不进行宿主环境插值。密码等字面量含 `$` 时，使用单引号包裹，或把美元符号写成 `\$`；未转义的 `$` 会被拒绝。不要把真实 `.env` 或 JSON 凭据提交到仓库。容器中的 Nginx 使用 raw env 文件，仅为后端地址渲染端口，不把代理配置当作应用配置来源。
 
@@ -337,7 +349,7 @@ curl -i http://127.0.0.1:28765/api/short \
 
 | 字段 | 说明 |
 | --- | --- |
-| `longUrl` | 必填字符串。可传原始 HTTP(S) URL，或该 URL 的 UTF-8 标准 Base64 编码（不是 URL-safe Base64）。解码后最多 8192 字符，不可指向短链服务自身。 |
+| `longUrl` | 必填字符串。可传原始 HTTP(S) URL，或该 URL 的 UTF-8 标准 Base64 编码（不是 URL-safe Base64）。按原始或解码后的整条 URL 计数，上限由 [`max_long_url_chars`](#自定义长链接字符数上限) 决定（默认 8192）；不可指向短链服务自身。 |
 | `shortKey` | 可选字符串。省略或传 `""` 时自动生成 7 位字母数字短码。自定义短码区分大小写，允许 `A–Z`、`a–z`、`0–9`、`-`、`_`，长度 1–20；不能使用 `short`、`api`、`admin`，也不能覆盖现有短码。 |
 
 创建成功示例（`/api/short` 为 HTTP 201，`/short` 为 HTTP 200）：
