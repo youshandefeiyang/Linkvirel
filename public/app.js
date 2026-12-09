@@ -66,6 +66,7 @@
     const toast = document.querySelector('#toast');
     let pending = false;
     let toastTimer;
+    let copyFeedback = 0;
     let history = readHistory();
 
     document.querySelector('#domain-prefix').textContent = `${window.location.host}/`;
@@ -153,28 +154,55 @@
       toastTimer = setTimeout(() => { toast.hidden = true; }, 3000);
     }
 
-    async function copyText(value) {
+    function startAutomaticCopy(shortUrl) {
+      // In WebKit the write must start in the submit gesture, before awaiting
+      // the server. ClipboardItem lets the bytes arrive asynchronously.
       try {
-        if (navigator.clipboard && window.isSecureContext) {
-          await navigator.clipboard.writeText(value);
-        } else {
-          const previousFocus = document.activeElement;
-          const temporary = document.createElement('textarea');
-          temporary.value = value;
-          temporary.setAttribute('readonly', '');
-          temporary.style.position = 'fixed';
-          temporary.style.opacity = '0';
-          document.body.append(temporary);
-          temporary.select();
-          const copied = document.execCommand('copy');
-          temporary.remove();
-          if (previousFocus && typeof previousFocus.focus === 'function') previousFocus.focus();
-          if (!copied) throw new Error('copy unavailable');
-        }
-        notify('已复制');
+        const clipboard = window.isSecureContext ? navigator.clipboard : undefined;
+        if (typeof clipboard?.write !== 'function' || typeof ClipboardItem !== 'function') return Promise.resolve(false);
+        const type = 'text/plain';
+        const content = shortUrl.then((value) => new Blob([value], { type }));
+        // The browser can reject the write before reading the deferred data.
+        content.catch(() => {});
+        return clipboard.write([new ClipboardItem({ [type]: content })]).then(() => true, () => false);
       } catch (_) {
-        notify('无法自动复制，请手动复制。');
+        return Promise.resolve(false);
       }
+    }
+
+    function copyWithTextSelection(value) {
+      const previousFocus = document.activeElement;
+      const temporary = document.createElement('textarea');
+      temporary.value = value;
+      temporary.setAttribute('readonly', '');
+      temporary.style.position = 'fixed';
+      temporary.style.top = '0';
+      temporary.style.left = '0';
+      temporary.style.opacity = '0';
+      document.body.append(temporary);
+      try {
+        temporary.focus({ preventScroll: true });
+        temporary.select();
+        temporary.setSelectionRange(0, value.length);
+        return document.execCommand('copy');
+      } finally {
+        temporary.remove();
+        if (previousFocus && typeof previousFocus.focus === 'function') previousFocus.focus({ preventScroll: true });
+      }
+    }
+
+    async function copyText(value) {
+      const feedback = ++copyFeedback;
+      let copied = false;
+      try {
+        if (window.isSecureContext && typeof navigator.clipboard?.writeText === 'function') {
+          await navigator.clipboard.writeText(value);
+          copied = true;
+        } else {
+          copied = copyWithTextSelection(value);
+        }
+      } catch (_) { /* Copy is optional, including in restricted browsers. */ }
+      if (feedback === copyFeedback) notify(copied ? '已复制' : '无法复制，请长按短链接手动复制。');
     }
 
     function showError(message, input) {
@@ -199,6 +227,23 @@
       submitButton.classList.toggle('is-loading', value);
       submitLabel.textContent = value ? '正在生成' : '生成短链接';
       form.setAttribute('aria-busy', String(value));
+    }
+
+    async function createShortUrl(longUrl, shortKey, signal) {
+      const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
+      const token = tokenInput.value.trim();
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const response = await fetch('/short', { method: 'POST', headers, body: JSON.stringify({ longUrl, shortKey }), signal, cache: 'no-store', credentials: 'omit' });
+      let data;
+      try { data = await response.json(); } catch (_) { throw new Error(response.status >= 500 ? '服务暂时不可用，请稍后重试。' : '服务返回了无法识别的响应。'); }
+      if (!response.ok || data.Code !== 1) {
+        if (response.status === 401 || response.status === 403) throw new Error('访问凭证缺失或不正确，请展开「访问凭证」填写 API Key。');
+        if (response.status === 429) throw new Error('当前请求较多，请稍等片刻再试。');
+        if (typeof data.Message === 'string' && data.Message.startsWith('short key already exists')) throw new Error('短码已被使用，请换一个。');
+        throw new Error(typeof data.Message === 'string' && data.Message ? data.Message : '短链接生成失败，请稍后重试。');
+      }
+      if (typeof data.ShortUrl !== 'string' || !httpUrl(data.ShortUrl)) throw new Error('服务未返回有效的短链接，请联系管理员。');
+      return data.ShortUrl;
     }
 
     form.addEventListener('submit', async (event) => {
@@ -231,29 +276,23 @@
       announcement.textContent = '';
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 15000);
+      const feedback = ++copyFeedback;
       try {
-        const headers = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
-        const token = tokenInput.value.trim();
-        if (token) headers.Authorization = `Bearer ${token}`;
-        const response = await fetch('/short', { method: 'POST', headers, body: JSON.stringify({ longUrl, shortKey }), signal: controller.signal, cache: 'no-store', credentials: 'omit' });
-        let data;
-        try { data = await response.json(); } catch (_) { throw new Error(response.status >= 500 ? '服务暂时不可用，请稍后重试。' : '服务返回了无法识别的响应。'); }
-        if (!response.ok || data.Code !== 1) {
-          if (response.status === 401 || response.status === 403) throw new Error('访问凭证缺失或不正确，请展开「访问凭证」填写 API Key。');
-          if (response.status === 429) throw new Error('当前请求较多，请稍等片刻再试。');
-          if (typeof data.Message === 'string' && data.Message.startsWith('short key already exists')) throw new Error('短码已被使用，请换一个。');
-          throw new Error(typeof data.Message === 'string' && data.Message ? data.Message : '短链接生成失败，请稍后重试。');
-        }
-        if (typeof data.ShortUrl !== 'string' || !httpUrl(data.ShortUrl)) throw new Error('服务未返回有效的短链接，请联系管理员。');
-        resultLink.href = data.ShortUrl;
-        resultLink.textContent = data.ShortUrl;
+        const creation = createShortUrl(longUrl, shortKey, controller.signal);
+        const automaticCopy = startAutomaticCopy(creation);
+        const shortUrl = await creation;
+        resultLink.href = shortUrl;
+        resultLink.textContent = shortUrl;
         resultSection.hidden = false;
-        announcement.textContent = `已生成：${data.ShortUrl}`;
-        history = [{ url: data.ShortUrl, createdAt: Date.now() }, ...history.filter((entry) => entry.url !== data.ShortUrl)].slice(0, MAX_HISTORY);
+        announcement.textContent = `已生成：${shortUrl}`;
+        history = [{ url: shortUrl, createdAt: Date.now() }, ...history.filter((entry) => entry.url !== shortUrl)].slice(0, MAX_HISTORY);
         saveHistory();
         renderHistory();
         copyResult.focus({ preventScroll: true });
         resultSection.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'nearest' });
+        automaticCopy.then((copied) => {
+          if (feedback === copyFeedback) notify(copied ? '已复制短链接' : '短链接已生成，请点击「复制」。');
+        });
       } catch (error) {
         showError(error.name === 'AbortError' ? '请求超时，请检查网络后重试。' : error instanceof TypeError ? '无法连接到服务，请检查网络后重试。' : error.message || '生成失败，请稍后重试。');
       } finally {

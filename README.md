@@ -23,6 +23,7 @@ Linkvirel 是基于 Rust、Axum 和 Redis 的短链接服务：创建短链、�
 
 - 支持自动短码与自定义短码，原子创建防止并发覆盖。
 - JSON、URL 编码表单、multipart 和标准 Base64 输入，支持自定义长链接字符数上限。
+- 网页生成成功后会尝试自动复制短链。移动端（包括 iOS Safari）请优先通过 HTTPS 访问；若浏览器未允许自动复制，仍可点击「复制」或长按短链手动复制。
 - GET/HEAD 返回相同跳转状态和 `Location`；默认 302，可选 301、307、308。
 - 多域名列表按当前 Host 选择 HTTPS 地址，同一短码可从多个配置域名访问。
 - Redis 为唯一持久存储，主机、端口、密码分别配置，支持逻辑 DB 编号和多实例部署。
@@ -425,6 +426,7 @@ curl -I -L --max-redirs 5 -A 'Stash/5.0.0' http://127.0.0.1:28765/demo
 Ubuntu Redis 可执行入口回归说明见 [CI 修复记录](https://github.com/youshandefeiyang/Linkvirel/blob/HEAD/docs/ci-executable-resolution.md)。
 
 ```bash
+node --test scripts/test_clipboard.cjs
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets --locked
