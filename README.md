@@ -114,6 +114,11 @@ location / {
     proxy_send_timeout 30s;
     proxy_read_timeout 30s;
 
+    # 长链接跳转：适用于编码后约 32 KiB 的目标 URL。
+    proxy_buffer_size 64k;
+    proxy_buffers 4 32k;
+    proxy_busy_buffers_size 64k;
+
     proxy_redirect off;
     proxy_cache off;
     proxy_intercept_errors off;
@@ -140,14 +145,32 @@ location ~ .*\.(js|css)?$
 
 这些正则规则会优先于普通的 `location /` 匹配资源请求，转而读取网站目录；Linkvirel 的 JS、CSS 和图标由二进制内嵌提供，应交给后端返回，否则可能出现 `/app.js`、`/styles.css` 或图片 404。
 
-提高长链接上限后，如果创建成功但打开短链报 502，且 Nginx 日志出现 `upstream sent too big header`，请检查代理的 [`proxy_buffer_size`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffer_size)。缓冲区需要容纳包含 `Location` 在内的整个上游响应头；按实际响应头的字节数调整，必要时配套调整 `proxy_buffers` 和 `proxy_busy_buffers_size`。直接部署和 Docker Compose 中的 Nginx 都适用。
-
 HTTPS 站点还应在 `public_base_urls` 中配置实际的 HTTPS 域名，确保生成的短链使用正确协议。保存宝塔配置后检查并重载 Nginx：
 
 ```bash
 /www/server/nginx/sbin/nginx -t &&
 /www/server/nginx/sbin/nginx -s reload
 ```
+
+#### 长链接的 Nginx 响应头缓冲区
+
+创建短链成功，但访问时返回 `502`，且 Nginx 日志出现 `upstream sent too big header`，说明包含 `Location` 的上游响应头超过了 [`proxy_buffer_size`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffer_size)。默认值随平台而异，通常是 4 或 8 KiB。
+
+上方完整反代示例已在 `location /` 内设置这三项缓冲区，适用于将 [长链接上限](#自定义长链接字符数上限) 调到 **32768 字符**、跳转目标编码后约 32 KiB 的场景。
+
+- **独立 Nginx / 宝塔**：修改站点反代配置，执行 `nginx -t && nginx -s reload`（宝塔使用上面的可执行文件路径）。
+- **Docker Compose**：将上方示例的三项缓冲区配置加入 [`scripts/nginx.conf.template`](scripts/nginx.conf.template) 的现有 `location /`。如果只改了模板，可在项目目录先验证新模板，再只重建 Nginx，不重建应用或 Redis：
+
+  ```bash
+  docker compose run --rm --no-deps nginx nginx -t &&
+  docker compose up -d --no-deps --force-recreate nginx
+  ```
+
+  如果还修改了应用的 `.env`，需要重建应用容器才能让新上限生效，并保留原副本数。
+
+缓冲区按**整个上游响应头的字节数**设置，不按 URL 字符数设置。中文、emoji 等做百分号编码后可能超过 64 KiB，需要按实际响应头大小调整以上三项。无需为此调大 `client_max_body_size`：Linkvirel 的创建请求体上限仍为 **256 KiB**；`large_client_header_buffers` 也不控制重定向的响应头。
+
+可用一条接近实际最大长度的链接创建短链，再用 `curl -I https://s.example/abc123`（替换为生成的短链）检查第一跳。正常应收到配置的 3xx 状态和完整的 `Location`，无需跟随跳转。
 
 ## 部署三：Docker / Docker Compose
 
@@ -169,6 +192,8 @@ curl -f http://127.0.0.1:28765/api/healthz
 ```
 
 单实例使用 `docker compose up -d`。更新应用镜像时，先执行 `docker compose pull app`，再用相同的启动命令（保留原副本数）。应用不发布宿主端口，没有固定 `container_name`，所以扩容不会端口冲突。Nginx 用模板读取 `LINKVIREL_PORT`，空值采用 28765；代理保留原始 `Host` 和外部端口。Nginx 自身监听 28765；宿主映射由 `.env` 中的 `HTTP_PORT` 控制，默认同为 28765，它不属于应用业务配置。
+
+如果长链接可以创建但无法跳转，见 [长链接的 Nginx 响应头缓冲区](#长链接的-nginx-响应头缓冲区) 中的模板配置与重建步骤。
 
 Compose 要求 `.env` 存在，并把它只读绑定为 `/app/.env`，`create_host_path: false` 防止缺失文件变成目录。应用以 UID/GID `10001` 运行；挂载文件需要对该容器用户可读，请按部署环境安排权限，并勿提交真实凭据。Redis 开启 AOF，数据在 `redis-data` 命名卷；`docker compose down` 保留数据，`down -v` 会删除该卷。
 
@@ -242,6 +267,8 @@ docker run -d --name linkvirel --restart unless-stopped \
 - **Docker / Docker Compose**：在挂载到 `/app/.env` 的文件中添加或修改 `LINKVIREL_MAX_LONG_URL_CHARS=32768`，保留其他配置。用原有挂载参数重新创建容器；Compose 使用下文的重建命令，保留原副本数。
 
 该设置只限制**新建**短链，不影响已有短链。多实例部署应使用相同的值，避免不同实例对同一个创建请求产生不同的校验结果。提高字符数上限不会扩大 **256 KiB** 的创建请求体限制（包含 JSON、表单或 Base64 等编码开销），也不会改变反代、浏览器、订阅客户端或目标服务自身的大小限制。
+
+如果使用 Nginx 反代，建议同时检查 [长链接的 Nginx 响应头缓冲区](#长链接的-nginx-响应头缓冲区)。
 
 ### 多域名与动态 IP:端口
 
